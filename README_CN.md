@@ -11,11 +11,9 @@
 ## ✨ 核心特性 (Features)
 
 - **C++20 原生协程支持**：基于 `coke` 协程体系，完全废除回调地狱，支持原生 `co_await` 异步调用。
-- **统一状态与结果判定 (Unified Status)**：整合网络传输状态与 PostgreSQL 协议错误，通过 `res.ok()` 统一判定，并直接暴露 `res.sqlstate()`, `res.error_message()`, `res.affected_rows()`。
-- **响应缓冲区所有权转移 (Buffer Ownership Transfer)**：`PostgresResult` 通过 Move 语义接管 `PostgresResponse` 缓冲区，彻底消除跨协程挂起点的悬垂指针与 Use-After-Free 内存隐患。
-- **原生参数化查询与现代时间支持 (std::chrono)**：内置完整 PostgreSQL 类型映射，直接变参传递 `$1, $2, ...`；原生支持微秒精度 `std::chrono::system_clock::time_point` 双向绑定与解析（`as_time_point()`, `as_sys_time()`）。
-- **对称类型解码器 (Typed Cell Decoders)**：提供 `as_bool()`, `as_int()`, `as_bigint()`, `as_double()`, `as_time_point()`, `as_sys_time()`, `as_datetime()`, `as_uuid_string()`, `as_jsonb_string()`, `as_bytea()` 等完备提取接口。
-- **稳健的会话与事务管理 (Connection & Transaction)**：`PostgresConnection` 封装底层 `WFPostgresConnection`，支持事务状态实时跟踪（`in_transaction()`, `is_transaction_failed()`）与受控优雅断开（`disconnect()`）。
+- **类型化参数与结果**支持通过可变参数绑定值，并通过 `ckpg::rows`、`ckpg::one`、`ckpg::scalar<T>` 和 `ckpg::as_optional<T>` 读取结果。
+- **原生结果访问**提供拥有响应数据的 `PostgresResult`，可读取查询状态和游标元数据，也可对单元格执行带检查的转换。
+- **固定会话状态**：`PostgresConnection` 暴露上游事务状态，包括 `in_transaction()`、`is_transaction_failed()` 和 `outcome_unknown()`。失败或结果未知的会话需显式 disconnect 重置后再复用。
 ---
 
 ## 📦 依赖组件 (Dependencies)
@@ -78,110 +76,121 @@ xmake run tutorial_params
 
 ### 3. 基础查询示例 (Basic Query)
 
-独立查询不需要显式会话，直接使用 `PostgresClient`：
+独立查询可直接使用 `PostgresClient`。`ckpg::scalar<T>` 读取恰好一行一列的结果。
 
 ```cpp
+#include <cassert>
+#include <cstdint>
+#include <exception>
 #include <iostream>
+#include <optional>
+#include <string>
+
 #include "ckpg/postgres.h"
 #include "coke/wait.h"
 
 coke::Task<int> hello_postgres(const std::string &database_url) {
-    // 直接使用数据库连接字符串 URL 构造客户端
     ckpg::PostgresClient cli(database_url);
-
-    auto res = co_await cli.request("SELECT 'Hello, PostgreSQL!' AS greeting, current_timestamp;");
-    
-    // 统一状态判定：网络失败或 SQL 执行异常均返回 false
-    if (!res.ok()) {
-        std::cerr << "Query failed: " << res.error_message()
-                  << " [SQLSTATE: " << res.sqlstate() << "]\n";
+    try {
+        auto greeting = ckpg::scalar<std::string>(
+            co_await cli.request("SELECT 'Hello, PostgreSQL!' AS greeting;"));
+        std::cout << greeting << "\n";
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << "\n";
         co_return 1;
     }
-
-    // 直接使用 PostgresResult 构造结果集视图（零拷贝访问）
-    ckpg::PostgresResultSetView view(res);
-    std::vector<ckpg::PostgresCellView> cells;
-
-    while (view.next_row(cells)) {
-        std::cout << cells[0].as_string() << "\t"
-                  << cells[1].as_datetime_string() << "\n";
-    }
-
     co_return 0;
 }
 ```
 
 ### 4. 参数化查询 (Parameterized Query)
 
-支持直接在 `request` 传入变参，类型安全，自动转换底层 PG 参数格式（无需手动书写 `$1::int`）：
+将值（包括不可信的输入）作为可变参数绑定到 `$1`、`$2` 等占位符。将查询结果保存在局部变量中，再通过 `ckpg::rows(result)` 遍历。可能包含 SQL NULL 的列可使用 `ckpg::as_optional<T>` 读取。
 
 ```cpp
 coke::Task<int> query_users(ckpg::PostgresClient &cli) {
-    int user_id = 1001;
-    std::string role = "admin";
-    bool active = true;
-
-    // 自动将参数类型和值绑定至 $1, $2, $3
-    auto res = co_await cli.request(
-        "SELECT id, username, is_active, score FROM users WHERE id = $1 AND role = $2 AND is_active = $3;",
-        user_id, role, active
-    );
-
-    if (!res.ok()) {
-        std::cerr << "Query error: " << res.error_message() << "\n";
+    try {
+        auto result = co_await cli.request(
+            "SELECT id, username, is_active, score FROM users "
+            "WHERE id = $1 AND role = $2 AND is_active = $3;",
+            1001, "admin", true);
+        for (auto row : ckpg::rows(result)) {
+            auto field = row.begin();
+            auto id = (*field++).as<std::int32_t>();
+            auto username = (*field++).as<std::string>();
+            auto active = (*field++).as<bool>();
+            auto score = ckpg::as_optional<double>(*field);
+            std::cout << "User: " << id << ", " << username
+                      << ", active=" << (active ? "true" : "false") << ", score=";
+            if (score)
+                std::cout << *score;
+            else
+                std::cout << "NULL";
+            std::cout << "\n";
+        }
+    } catch (const std::exception &error) {
+        std::cerr << error.what() << "\n";
         co_return 1;
     }
-
-    ckpg::PostgresResultSetView view(res);
-    std::vector<ckpg::PostgresCellView> cells;
-
-    while (view.next_row(cells)) {
-        // 使用强类型提取器
-        int64_t id = cells[0].as_bigint();
-        std::string username = cells[1].as_string();
-        bool is_active = cells[2].as_bool();
-        double score = cells[3].as_double();
-
-        std::cout << "User: " << id << ", " << username
-                  << ", active=" << (is_active ? "true" : "false")
-                  << ", score=" << score << "\n";
-    }
-
     co_return 0;
 }
 ```
 
-### 5. 事务级会话 (Transaction Session)
+### 5. 单行与可空标量 (Single Row and Nullable Scalar)
 
-当需要执行 `BEGIN` / `COMMIT` / `ROLLBACK`、创建临时表或依赖连接级状态时，使用 `PostgresConnection`：
+`ckpg::one` 要求结果恰好包含一行。传入左值（包括 `const` 左值）时，返回借用结果数据的 `ckpg::PostgresRowView`。传入右值时，返回拥有自身数据的 `ckpg::PostgresRow`，可在原结果销毁后继续使用。唯一的单元格可能为 SQL NULL 时，使用 `ckpg::scalar<std::optional<T>>`。
+
+```cpp
+// 在已创建 PostgresClient cli 的协程中使用。
+const auto result = co_await cli.request("SELECT $1 AS id, $2 AS name;", 1001, "Alice");
+auto row = ckpg::one(result);
+std::cout << row[0].as<std::int32_t>() << " " << row[1].as<std::string>() << "\n";
+
+auto owned_row = ckpg::one(co_await cli.request("SELECT $1 AS id, $2 AS name;", 1002, "Bob"));
+std::cout << owned_row[0].as<std::int32_t>() << " " << owned_row[1].as<std::string>() << "\n";
+
+auto high_score = ckpg::scalar<std::optional<double>>(
+    co_await cli.request("SELECT max(score) FROM users WHERE role = $1;", "admin"));
+```
+
+### 6. 事务级会话 (Transaction Session)
+
+事务、临时表等连接级操作使用 `PostgresConnection`。每个 `co_await` 得到的结果都通过原生 `status()` 报告传输或服务端错误。
 
 ```cpp
 coke::Task<int> transfer_funds(const ckpg::PostgresClientParams &params, int from_id, int to_id, double amount) {
-    // 创建专用连接，内部持有独占的会话上下文
     ckpg::PostgresConnection conn(params);
-
-    // 开启事务
-    auto begin_res = co_await conn.request("BEGIN;");
-    if (!begin_res.ok()) co_return 1;
-
-    // 支持实时事务状态查询
-    assert(conn.in_transaction());
-
-    // 执行扣款与加款
-    auto res1 = co_await conn.request("UPDATE accounts SET balance = balance - $1 WHERE id = $2;", amount, from_id);
-    auto res2 = co_await conn.request("UPDATE accounts SET balance = balance + $1 WHERE id = $2;", amount, to_id);
-
-    if (!res1.ok() || !res2.ok()) {
-        // 事务中若发生 SQL 错误，conn.is_transaction_failed() 会自动变为 true
-        std::cerr << "Transaction failed, rolling back...\n";
-        co_await conn.request("ROLLBACK;");
+    auto begin = co_await conn.request("BEGIN;");
+    if (!begin.status().ok()) {
+        std::cerr << begin.status().to_string() << "\n";
         co_return 1;
     }
+    assert(conn.in_transaction());
 
-    co_await conn.request("COMMIT;");
-
-    // 安全断开连接并回收底层资源
-    co_await conn.disconnect();
+    auto debit = co_await conn.request("UPDATE accounts SET balance = balance - $1 WHERE id = $2;", amount, from_id);
+    if (!debit.status().ok()) {
+        std::cerr << debit.status().to_string() << "\n";
+        auto reset = co_await conn.disconnect();
+        if (!reset.status().ok()) std::cerr << reset.status().to_string() << "\n";
+        co_return 1;
+    }
+    auto credit = co_await conn.request("UPDATE accounts SET balance = balance + $1 WHERE id = $2;", amount, to_id);
+    if (!credit.status().ok()) {
+        std::cerr << credit.status().to_string() << "\n";
+        auto reset = co_await conn.disconnect();
+        if (!reset.status().ok()) std::cerr << reset.status().to_string() << "\n";
+        co_return 1;
+    }
+    auto commit = co_await conn.request("COMMIT;");
+    if (!commit.status().ok()) {
+        std::cerr << commit.status().to_string() << "\n";
+        co_return 1;
+    }
+    auto disconnected = co_await conn.disconnect();
+    if (!disconnected.status().ok()) {
+        std::cerr << disconnected.status().to_string() << "\n";
+        co_return 1;
+    }
     co_return 0;
 }
 ```
@@ -190,8 +199,12 @@ coke::Task<int> transfer_funds(const ckpg::PostgresClientParams &params, int fro
 
 ## ⚠️ 生命周期与安全性说明 (Lifetime & Safety)
 
-1. **响应所有权转移**：`PostgresResult` 内部持有响应数据的完整所有权，即使底层网络任务已被释放，结果在跨协程挂起或传递到外部函数后仍然安全有效。
-2. **连接析构约束**：从同一 `PostgresConnection` 创建的所有 Awaiter 必须在连接析构前完成。连接析构时会释放其对应的逻辑连接标识。
+- `ckpg::rows(result)` 接收左值，按需逐行返回 `ckpg::PostgresRowView` 值，支持单遍迭代。迭代器前进或销毁后，已复制的行视图仍然有效。使用 `rows`、`one` 或原生游标返回的借用行或单元格时，应保留结果对象，且避免移动或修改它。通过拥有数据的 `PostgresRow` 取得的单元格视图同样借用该行的数据。
+- 通过 `row[i]` 或 `row.at(i)` 访问 `PostgresRowView` 的列时，需要扫描前面的 `i` 列。逐列使用索引的耗时随列数呈平方增长。使用 `for (auto cell : row)` 可在线性时间内遍历所有列。
+- `rows`、`one` 和 `scalar` 读取第一个结果集，查询或读取失败时抛出 `std::runtime_error`。`one` 和 `scalar` 在行数不符时抛出 `std::length_error`，`scalar` 也会在列数不符时抛出此异常。
+- `as<T>()` 和 `scalar<T>()` 遇到 SQL NULL 或转换失败时抛出 `std::invalid_argument`。`as_optional<T>()` 和 `scalar<std::optional<T>>()` 遇到 SQL NULL 时返回 `std::nullopt`，转换失败时抛出 `std::invalid_argument`。
+- 使用原生接口时，先检查 `result.status()`，再使用 `result.cursor()`。游标及其单元格视图借用结果对象。读取时检查 `ckpg::PostgresFetch::Error` 或 `cursor.failed()`。`try_get(out)` 通过返回值报告转换是否成功，`value_or(fallback)` 仅为 NULL 提供默认值。CLI 通过游标读取命令标签。[CLI 示例](tutorial/postgres_cli.cc)
+- 在 `PostgresConnection` 析构前完成该连接上的所有操作。通过 `in_transaction()`、`is_transaction_failed()` 和 `outcome_unknown()` 判断会话状态。复用失败或状态未知的会话前，应执行并检查 `disconnect()` 以重置连接。重试中断的操作前，先确认原操作是否已生效。
 
 ---
 

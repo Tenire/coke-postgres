@@ -360,9 +360,24 @@ bool PostgresConnection::is_transaction_failed() const
     return conn_ && conn_->is_transaction_failed();
 }
 
+bool PostgresConnection::outcome_unknown() const
+{
+    return conn_ && conn_->outcome_unknown();
+}
+
+wfpg::protocol::PostgresError PostgresConnection::get_transaction_error() const
+{
+    return conn_ ? conn_->get_transaction_error() : wfpg::protocol::PostgresError{};
+}
+
 int32_t PostgresConnection::get_backend_pid() const
 {
     return conn_ ? conn_->get_backend_pid() : 0;
+}
+
+std::string PostgresConnection::get_backend_secret_data() const
+{
+    return conn_ ? conn_->get_backend_secret_data() : std::string{};
 }
 
 std::size_t PostgresConnection::acquire_conn_id()

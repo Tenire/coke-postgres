@@ -1,8 +1,7 @@
 #include <iostream>
 #include <string>
 
-#include "ckpg/postgres_client.h"
-#include "ckpg/postgres_utils.h"
+#include "ckpg/postgres.h"
 #include "coke/wait.h"
 #include "coke/global.h"
 
@@ -15,38 +14,41 @@ coke::Task<> run(const ckpg::PostgresClientParams &params)
         if (sql == "quit" || sql == "\\q")
             break;
 
-        auto res = co_await cli.request(sql);
-        if (!res.ok()) {
-            std::cerr << "Query failed: " << res.error_message();
-            if (!res.sqlstate().empty()) {
-                std::cerr << " [SQLSTATE " << res.sqlstate() << "]";
-            }
-            std::cerr << "\n";
+        auto result = co_await cli.request(sql);
+        if (!result.status().ok()) {
+            std::cerr << "Query failed: " << result.status().to_string() << "\n";
             continue;
         }
 
-        ckpg::PostgresResultSetView view(res);
-        if (view.is_error()) {
-            std::cerr << "Result error: " << res.error_message() << "\n";
-            continue;
-        }
-
-        std::vector<ckpg::PostgresCellView> cells;
+        // The native cursor also exposes the command tag after fetching.
+        auto cursor = result.cursor();
+        ckpg::PostgresRowView row;
         int row_count = 0;
-        while (view.next_row(cells)) {
-            for (size_t i = 0; i < cells.size(); ++i) {
-                if (cells[i].is_null()) {
+        ckpg::PostgresFetch fetch;
+        while ((fetch = cursor.fetch_row(row)) == ckpg::PostgresFetch::Row) {
+            auto remaining = row.size();
+            for (auto cell : row) {
+                if (cell.is_null()) {
                     std::cout << "NULL";
                 } else {
-                    std::cout << cells[i].as_string();
+                    std::string value;
+                    if (!cell.try_get(value)) {
+                        std::cerr << "Invalid text value in result row\n";
+                        break;
+                    }
+                    std::cout << value;
                 }
-                if (i + 1 < cells.size()) std::cout << "\t|\t";
+                if (--remaining != 0) std::cout << "\t|\t";
             }
             std::cout << "\n";
             row_count++;
         }
-        if (!view.get_command_tag().empty()) {
-            std::cout << view.get_command_tag() << " (" << row_count << " rows)\n";
+        if (fetch == ckpg::PostgresFetch::Error || cursor.failed()) {
+            std::cerr << "Invalid result data\n";
+            continue;
+        }
+        if (!cursor.get_command_tag().empty()) {
+            std::cout << cursor.get_command_tag() << " (" << row_count << " rows)\n";
         } else {
             std::cout << "(" << row_count << " rows)\n";
         }

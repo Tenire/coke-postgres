@@ -1,6 +1,7 @@
+#include <cstdint>
+#include <exception>
 #include <iostream>
 #include <string>
-#include <vector>
 
 #include "ckpg/postgres.h"
 #include "coke/wait.h"
@@ -10,35 +11,25 @@ coke::Task<int> demo_parameterized_query(const ckpg::PostgresClientParams &param
     ckpg::PostgresClient cli(params);
 
     std::cout << "--- Demo 1: Parameterized Query ---\n";
-    // Native variadic arguments: $1 (int), $2 (text), $3 (bool), $4 (float8)
-    // Pure $1, $2, $3, $4 without any explicit :: casts!
-    auto res = co_await cli.request(
-        "SELECT $1 AS id, $2 AS name, $3 AS active, $4 AS score;",
-        1001, "Alice", true, 98.5
-    );
-    // Canonical error check: unified transport & SQL error status
-    if (!res.ok()) {
-        std::cerr << "Query failed: " << res.error_message()
-                  << " [SQLSTATE: " << res.sqlstate() << "]\n";
-        co_return 1;
-    }
-
-    ckpg::PostgresResultSetView view(res);
-    std::vector<ckpg::PostgresCellView> cells;
-
-    while (view.next_row(cells)) {
-        // High-level typed decoders directly from PostgresCellView
-        int id = cells[0].as_int();
-        std::string name = cells[1].as_string();
-        bool active = cells[2].as_bool();
-        double score = cells[3].as_double();
-
+    // The argument types supply the PostgreSQL types for $1 through $4.
+    try {
+        const auto result = co_await cli.request(
+            "SELECT $1 AS id, $2 AS name, $3 AS active, $4 AS score;",
+            1001, "Alice", true, 98.5);
+        auto row = ckpg::one(result);
+        auto field = row.begin();
+        auto id = (*field++).as<std::int32_t>();
+        auto name = (*field++).as<std::string>();
+        auto active = (*field++).as<bool>();
+        auto score = (*field).as<double>();
         std::cout << "Row: id=" << id
                   << ", name=" << name
                   << ", active=" << (active ? "true" : "false")
                   << ", score=" << score << "\n";
+    } catch (const std::exception &error) {
+        std::cerr << "Query failed: " << error.what() << "\n";
+        co_return 1;
     }
-
     co_return 0;
 }
 
@@ -48,44 +39,68 @@ coke::Task<int> demo_transaction(const ckpg::PostgresClientParams &params) {
     ckpg::PostgresConnection conn(params);
 
     // 1. Begin transaction
-    auto begin_res = co_await conn.request("BEGIN;");
-    if (!begin_res.ok()) {
-        std::cerr << "BEGIN failed: " << begin_res.error_message() << "\n";
+    auto begin_result = co_await conn.request("BEGIN;");
+    if (!begin_result.status().ok()) {
+        std::cerr << "BEGIN failed: " << begin_result.status().to_string() << "\n";
         co_return 1;
     }
     std::cout << "In transaction? " << (conn.in_transaction() ? "yes" : "no") << "\n";
 
-    // 2. Execute statements inside transaction
-    co_await conn.request("CREATE TEMP TABLE ckpg_demo_users (id int, name text);");
-    co_await conn.request("INSERT INTO ckpg_demo_users VALUES ($1, $2);", 1, "Bob");
-    co_await conn.request("INSERT INTO ckpg_demo_users VALUES ($1, $2);", 2, "Charlie");
+    auto table_result = co_await conn.request("CREATE TEMP TABLE ckpg_demo_users (id int, name text);");
+    if (!table_result.status().ok()) {
+        std::cerr << "CREATE TABLE failed: " << table_result.status().to_string() << "\n";
+        auto reset_result = co_await conn.disconnect();
+        if (!reset_result.status().ok())
+            std::cerr << "disconnect failed: " << reset_result.status().to_string() << "\n";
+        co_return 1;
+    }
+    auto first_insert = co_await conn.request("INSERT INTO ckpg_demo_users VALUES ($1, $2);", 1, "Bob");
+    if (!first_insert.status().ok()) {
+        std::cerr << "INSERT failed: " << first_insert.status().to_string() << "\n";
+        auto reset_result = co_await conn.disconnect();
+        if (!reset_result.status().ok())
+            std::cerr << "disconnect failed: " << reset_result.status().to_string() << "\n";
+        co_return 1;
+    }
+    auto second_insert = co_await conn.request("INSERT INTO ckpg_demo_users VALUES ($1, $2);", 2, "Charlie");
+    if (!second_insert.status().ok()) {
+        std::cerr << "INSERT failed: " << second_insert.status().to_string() << "\n";
+        auto reset_result = co_await conn.disconnect();
+        if (!reset_result.status().ok())
+            std::cerr << "disconnect failed: " << reset_result.status().to_string() << "\n";
+        co_return 1;
+    }
 
-    // 3. Query back
-    auto select_res = co_await conn.request("SELECT id, name FROM ckpg_demo_users ORDER BY id;");
-    if (select_res.ok()) {
-        ckpg::PostgresResultSetView view(select_res);
-        std::vector<ckpg::PostgresCellView> cells;
-        while (view.next_row(cells)) {
-            std::cout << "User #" << cells[0].as_int() << ": " << cells[1].as_string() << "\n";
+    bool success = true;
+    try {
+        auto select_result = co_await conn.request("SELECT id, name FROM ckpg_demo_users ORDER BY id;");
+        for (auto row : ckpg::rows(select_result)) {
+            auto field = row.begin();
+            auto id = (*field++).as<std::int32_t>();
+            auto name = (*field).as<std::string>();
+            std::cout << "User #" << id << ": " << name << "\n";
         }
+    } catch (const std::exception &error) {
+        std::cerr << "SELECT failed: " << error.what() << "\n";
+        success = false;
     }
 
-    // 4. Commit or Rollback
-    auto commit_res = co_await conn.request("COMMIT;");
-    if (!commit_res.ok()) {
-        std::cerr << "COMMIT failed: " << commit_res.error_message() << "\n";
+    if (success) {
+        auto commit_result = co_await conn.request("COMMIT;");
+        success = commit_result.status().ok();
+        if (success)
+            std::cout << "After commit, in transaction? " << (conn.in_transaction() ? "yes" : "no") << "\n";
+        else
+            std::cerr << "COMMIT failed: " << commit_result.status().to_string() << "\n";
+    }
+
+    auto disconnect_result = co_await conn.disconnect();
+    if (!disconnect_result.status().ok()) {
+        std::cerr << "disconnect failed: " << disconnect_result.status().to_string() << "\n";
         co_return 1;
     }
-    std::cout << "After commit, in transaction? " << (conn.in_transaction() ? "yes" : "no") << "\n";
 
-    // 5. Explicit safe disconnect
-    auto dis = co_await conn.disconnect();
-    if (!dis.ok()) {
-        std::cerr << "disconnect failed: " << dis.error_message() << "\n";
-        co_return 1;
-    }
-
-    co_return 0;
+    co_return success ? 0 : 1;
 }
 
 int main(int argc, char **argv) {
